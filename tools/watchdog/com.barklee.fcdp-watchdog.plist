@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: replace __HOME__ with your home directory (launchd does not
+     expand ~ or variables in plists), then:
+       cp com.barklee.fcdp-watchdog.plist ~/Library/LaunchAgents/
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.barklee.fcdp-watchdog.plist -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.barklee.fcdp-watchdog</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>__HOME__/tools/fcdp-watchdog/fcdp-watchdog.sh</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>30</integer>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>__HOME__/.local/state/fcdp-watchdog/watchdog-stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/.local/state/fcdp-watchdog/watchdog-stdout.log</string>
+</dict>
+</plist>

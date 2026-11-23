@@ -34,6 +34,7 @@ const LABEL_KEY = "fcdpProfileLabel";
 let ws = null;
 let attached = new Set(); // tabIds we've attached to
 let profileLabel = null; // this profile's label, once set/loaded
+let lastInbound = 0; // last time the bridge said anything (pong counts)
 
 function log(...a) { console.log("[fcdp]", ...a); }
 
@@ -71,12 +72,13 @@ function connect() {
     return;
   }
   ws.onopen = () => {
+    lastInbound = Date.now();
     log("connected to bridge", URL);
     sendHello();
   };
   ws.onclose = () => { log("bridge closed; reconnecting"); ws = null; setTimeout(connect, 1000); };
   ws.onerror = () => { /* onclose will follow */ };
-  ws.onmessage = (ev) => { handle(ev.data); };
+  ws.onmessage = (ev) => { lastInbound = Date.now(); handle(ev.data); };
 }
 
 async function ensureAttached(tabId) {
@@ -228,7 +230,7 @@ async function sendCommandOnTarget(targetId, method, params) {
 async function handle(data) {
   let msg;
   try { msg = JSON.parse(data); } catch { return; }
-  if (msg.ping) { return; } // keepalive from bridge; presence is enough
+  if (msg.ping || msg.pong) { return; } // keepalive traffic; presence is enough
   const { id, tabId, targetId, method, params } = msg;
   if (id == null) return;
 
@@ -349,8 +351,18 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 chrome.alarms.create("fcdp-keepalive", { periodInMinutes: 0.33 });
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name !== "fcdp-keepalive") return;
-  if (ws && ws.readyState === WebSocket.OPEN) send({ ping: true });
-  else connect();
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    if (lastInbound && Date.now() - lastInbound > 75000) {
+      // Socket claims OPEN but the bridge has sent nothing (not even a pong)
+      // for 75s: it is a zombie half-open connection. Force a fresh one.
+      log("heartbeat timeout; forcing reconnect");
+      try { ws.close(); } catch (e) {}
+      ws = null;
+      connect();
+      return;
+    }
+    send({ ping: true });
+  } else connect();
 });
 
 chrome.runtime.onStartup.addListener(connect);

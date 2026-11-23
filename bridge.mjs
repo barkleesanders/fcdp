@@ -112,6 +112,7 @@ wss.on('listening', () =>
 wss.on('connection', (sock) => {
   sock._id = ++connSeq;
   conns.add(sock);
+  sock._lastRx = Date.now();
   log(`ext#${sock._id} connected (${conns.size} profile(s) live)`);
   log('profile attestation: enforced by external guard (bridge has no TCC access to profile files)');
   sock.on('message', (buf) => {
@@ -121,9 +122,10 @@ wss.on('connection', (sock) => {
     } catch {
       return;
     }
+    sock._lastRx = Date.now();
     onExtMessage(sock, msg);
   });
-  sock.on('close', () => {
+  sock.on('close', (code, reason) => {
     conns.delete(sock);
     const s = connTabs.get(sock);
     if (s) {
@@ -133,9 +135,9 @@ wss.on('connection', (sock) => {
     connLabel.delete(sock);
     connTabDetails.delete(sock);
     if (activeConn === sock) activeConn = null;
-    log(`ext#${sock._id} disconnected (${conns.size} left)`);
+    log(`ext#${sock._id} disconnected code=${code} reason=${JSON.stringify(String(reason || ''))} (${conns.size} left)`);
   });
-  sock.on('error', () => {});
+  sock.on('error', (e) => { log(`ext#${sock._id} socket error: ${e && e.message}`); });
 });
 
 function onExtMessage(ws, msg) {
@@ -161,6 +163,10 @@ function onExtMessage(ws, msg) {
       connTabDetails.set(ws, msg.tabSample.map((t) => ({ url: t.url, title: t.title, windowId: t.windowId })));
     }
     if (Array.isArray(msg.attached)) for (const t of msg.attached) ownerSet(ws, t);
+    return;
+  }
+  if (msg.ping) {
+    try { ws.send(JSON.stringify({ pong: true })); } catch {}
     return;
   }
   if (msg.event) {
@@ -468,3 +474,24 @@ function shutdown() {
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+
+// Liveness sweep (2026-11-22, after the silent-wedge outage): the bridge used
+// to keep half-open extension sockets forever and log nothing when a client
+// vanished, so a wedged Chrome looked identical to a quiet one. Any extension
+// message (incl. its ~20s app ping) refreshes _lastRx; a connection silent
+// for >90s is terminated and logged, and a health line lands every 5 minutes
+// so silence itself is diagnosable from this log.
+setInterval(() => {
+  const now = Date.now();
+  for (const s of [...conns]) {
+    const silentMs = now - (s._lastRx || now);
+    if (silentMs > 90000) {
+      log(`ext#${s._id} stale: no traffic for ${Math.round(silentMs / 1000)}s; terminating`);
+      try { s.terminate(); } catch {}
+    }
+  }
+}, 30000);
+setInterval(() => {
+  const labels = [...conns].map((s) => connLabel.get(s) || `unlabeled#${s._id}`);
+  log(`health: conns=${conns.size} profiles=[${labels.join(', ')}]`);
+}, 300000);

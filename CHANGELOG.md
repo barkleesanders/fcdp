@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.0 — 2026-11-22
+
+Liveness release, from a real silent outage: Chrome's browser process
+wedged without crashing (0% CPU, AppleScript and accessibility dead, no
+crash report), both profiles' extension workers stopped talking to a
+healthy bridge, and a dozen bridge restarts changed nothing — only a
+Chrome restart healed it, after 62 blind minutes. The link now notices,
+logs, and heals itself at every layer.
+
+- Bridge: disconnects are logged with their WebSocket close code and
+  reason, and socket errors are logged instead of swallowed — a vanished
+  client is no longer indistinguishable from a quiet one.
+- Bridge: the extension's app-level `{ping:true}` keepalive is now
+  answered with `{pong:true}`, giving the extension a real round-trip
+  signal instead of a one-way shout.
+- Bridge: liveness sweep. Any extension message refreshes the
+  connection's last-traffic stamp; a connection silent for >90s is
+  terminated and logged as stale, and a `health: conns=N profiles=[...]`
+  line lands every 5 minutes so silence is diagnosable from the log
+  alone.
+- Extension: heartbeat-timeout reconnect. The keepalive alarm now tracks
+  the last inbound traffic; a socket that claims OPEN but has heard
+  nothing from the bridge (not even a pong) for >75s is treated as a
+  zombie half-open connection and force-reconnected.
+- Watchdog (`tools/watchdog/`): a new external watchdog for macOS that
+  watches for zero extension connections and climbs its own ladder —
+  bridge kickstart, wedge probe (AppleScript + accessibility), optional
+  extension reload, and a guarded Chrome restart (max 1 per episode,
+  2 per day) — logging every action and heal. It covers the failure the
+  in-process layers cannot: Chrome itself stopped scheduling the
+  workers, so nothing inside Chrome can recover.
+
 ## 0.2.2 — 2026-11-16
 
 Sync of the production code back into the public repo (the live install
