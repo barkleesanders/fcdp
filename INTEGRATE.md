@@ -38,6 +38,17 @@ profile's `Secure Preferences` and reloads it from the folder on every subsequen
 launch — as long as `~/tools/fcdp/extension` still exists. No `ccb-up.sh` edit is
 needed, and no Default-Chrome relaunch is required to load it.
 
+**⚠️ If the extension later vanishes and Developer mode is off again, Chrome wiped it — and the
+trigger is a launch, not the extension.** A Chrome browser process started from an SSH/cron/background
+session cannot read the "Chrome Safe Storage" Keychain key, so Chrome resets its tracked preferences
+within seconds: every extension registration in every loaded profile, plus Developer mode. Integrations
+must therefore start or restart the real Chrome **only through LaunchServices** —
+`tools/chrome-launch/chrome-launch` or `open -a "Google Chrome"` — and never by exec'ing
+`.../Contents/MacOS/Google Chrome` (no `nohup`, no `subprocess.Popen` of the binary) unless the
+instance has its own `--user-data-dir`. After any start, `chrome-launch --check` must exit 0
+(3 = keyless, 5 = could not measure, which is not a pass). Mechanism, evidence and recovery: README,
+"Starting Chrome: never exec the binary from SSH".
+
 Cosmetic caveats after loading:
 - Chrome shows a **"Disable developer-mode extensions"** bubble on each startup
   (dismiss it; it does not unload the extension).

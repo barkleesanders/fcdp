@@ -1,0 +1,173 @@
+#!/bin/bash
+# chrome-launch — start, restart, or audit your REAL Google Chrome on macOS
+# without wiping its extensions.
+#
+# WHY THIS EXISTS
+# Chrome keeps hashes of its protected ("tracked") preferences encrypted under
+# the "Chrome Safe Storage" key in the login Keychain. A Chrome browser process
+# started from an SSH session — `nohup ".../MacOS/Google Chrome" ... &`,
+# `subprocess.Popen([CHROME, ...])`, a cron wrapper — cannot read that key
+# (securityd answers CSSMERR_CSP_NO_USER_INTERACTION). Chrome up to and
+# including 158 then treats every protected preference as tampered and RESETS
+# it within about two seconds of launch: `extensions.settings` (every extension
+# registration in every profile that loads, the fcdp bridge extension included)
+# and `extensions.ui.developer_mode` are wiped, and the profile stamps
+# `prefs.preference_reset_time`. A keyless Chrome also cannot save cookies, so
+# site sign-ins die at the next restart.
+#
+# `open` from the same SSH session does NOT trigger it: LaunchServices starts
+# Chrome inside the GUI login session, where the Keychain is readable.
+#
+# So: never exec the Chrome binary for your real profile. Use this script (or
+# plain `open -a "Google Chrome"`). A binary exec with its own
+# `--user-data-dir` (scratch profile, headless render, a debug instance) does
+# not touch the real profile and is outside this rule.
+#
+# Upstream changed this behaviour on Chromium main on 2026-11-20 (commit
+# d893ff2b42, "Treat undecryptable encrypted hashes as missing"); builds that
+# predate it reset instead. Keep the rule regardless — the cookie loss alone is
+# reason enough.
+#
+# USAGE
+#   chrome-launch [chrome args / urls ...]
+#       Start Chrome, or hand the args to the running instance, through
+#       LaunchServices. Example:
+#         chrome-launch --profile-directory="Profile 1" https://example.com
+#   chrome-launch --check
+#       Audit the running browser process. Exit codes:
+#         0  launched in the GUI session (Keychain readable)
+#         3  KEYLESS — launched from an SSH/background session. Do not start
+#            it again by any other route; run `chrome-launch --restart`.
+#         4  Chrome is not running
+#         5  could not measure (never treat this as a pass)
+#   chrome-launch --restart [chrome args ...]
+#       Quit Chrome (graceful, then TERM, then KILL) and start it again through
+#       LaunchServices, then run --check. This interrupts everything using the
+#       browser; if other automation shares the desktop, take your own lock
+#       first.
+#
+# ENVIRONMENT
+#   CHROME_APP       application name for `open`     (default: Google Chrome)
+#   CHROME_USER_DATA real user-data-dir               (default: ~/Library/Application Support/Google/Chrome)
+set -u
+CHROME_APP="${CHROME_APP:-Google Chrome}"
+CHROME_BIN_SUFFIX="${CHROME_APP}.app/Contents/MacOS/${CHROME_APP}"
+REAL_UDD="${CHROME_USER_DATA:-$HOME/Library/Application Support/Google/Chrome}"
+
+if [ "$(uname -s)" != "Darwin" ]; then
+  echo "chrome-launch: macOS only (LaunchServices + Keychain)" >&2
+  exit 5
+fi
+
+browser_pid() {
+  # The browser process that owns the REAL user-data-dir: not a helper
+  # (--type=), not an instance with its own --user-data-dir, not headless.
+  # Identify it by EXECUTABLE (ps comm), never by command text: `pgrep -f`
+  # also matches any shell whose command line merely mentions the Chrome path,
+  # and auditing that shell produces a false KEYLESS verdict. Prefer the pid
+  # Chrome itself records in SingletonLock; otherwise the first candidate.
+  local p c a lock cands=""
+  for p in $(pgrep -f "$CHROME_BIN_SUFFIX"); do
+    c=$(ps -o comm= -p "$p" 2>/dev/null) || continue
+    case "$c" in */"$CHROME_BIN_SUFFIX") ;; *) continue ;; esac
+    a=$(ps -o args= -p "$p" 2>/dev/null) || continue
+    case "$a" in *--type=*|*--user-data-dir=*|*--headless*) continue ;; esac
+    cands="$cands $p"
+  done
+  [ -z "$cands" ] && return 0
+  lock=$(readlink "$REAL_UDD/SingletonLock" 2>/dev/null | sed 's/.*-//')
+  for p in $cands; do [ "$p" = "$lock" ] && { echo "$p"; return 0; }; done
+  for p in $cands; do echo "$p"; return 0; done
+}
+
+encrypted_hash_count() {
+  # A keyless Chrome cannot write per-preference encrypted hashes, so a profile
+  # it has rewritten carries none. Reads the most recently written profile.
+  /usr/bin/python3 - "$REAL_UDD" <<'PY' 2>/dev/null
+import glob, json, os, sys
+
+def count(o):
+    n = 0
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k.endswith("_encrypted_hash") and k != "super_encrypted_hash":
+                n += 1
+            n += count(v)
+    return n
+
+paths = glob.glob(os.path.join(sys.argv[1], "*", "Secure Preferences"))
+if not paths:
+    print("x")
+    sys.exit(0)
+newest = max(paths, key=os.path.getmtime)
+try:
+    with open(newest, encoding="utf-8") as fh:
+        data = json.load(fh)
+    print(count(data.get("protection", {}).get("macs", {})))
+except Exception:
+    print("x")
+PY
+}
+
+check() {
+  local pid info resp n
+  pid=$(browser_pid)
+  if [ -z "$pid" ]; then echo "chrome-launch: Chrome is not running"; return 4; fi
+  # Primary: the responsible process and launchd domain. `launchctl procinfo`
+  # needs root; it is used only when passwordless sudo is available.
+  if info=$(sudo -n /bin/launchctl procinfo "$pid" 2>/dev/null) && [ -n "$info" ]; then
+    resp=$(printf '%s\n' "$info" | sed -n 's/^responsible path = //p' | head -1)
+    case "$resp" in
+      *sshd*|*/ssh*)
+        echo "chrome-launch: KEYLESS pid=$pid responsible=$resp (launched from an SSH session; Keychain unreadable)"; return 3 ;;
+      *"/${CHROME_APP}.app/"*|*code_sign_clone*)
+        echo "chrome-launch: ok pid=$pid responsible=$resp (GUI session)"; return 0 ;;
+      "")
+        : ;;  # fall through to the structural check
+      *)
+        # Some other parent (Terminal, a LaunchAgent shell...). Those sit in
+        # the GUI session when the domain says so.
+        if printf '%s\n' "$info" | grep -q "gui/"; then
+          echo "chrome-launch: ok pid=$pid responsible=$resp (gui domain)"; return 0
+        fi ;;
+    esac
+  fi
+  # Fallback (no root): the structural signal in the profile itself.
+  n=$(encrypted_hash_count)
+  case "$n" in
+    x|"") echo "chrome-launch: UNMEASURED pid=$pid (no procinfo, preferences unreadable)"; return 5 ;;
+    0) echo "chrome-launch: KEYLESS pid=$pid (the active profile carries 0 encrypted preference hashes)"; return 3 ;;
+    *) echo "chrome-launch: ok pid=$pid (the active profile carries $n encrypted preference hashes)"; return 0 ;;
+  esac
+}
+
+launch() {
+  if [ "$#" -gt 0 ]; then
+    /usr/bin/open -na "$CHROME_APP" --args "$@"
+  else
+    /usr/bin/open -a "$CHROME_APP"
+  fi
+}
+
+case "${1:-}" in
+  --check) check; exit $? ;;
+  --restart)
+    shift
+    pid=$(browser_pid)
+    if [ -n "$pid" ]; then
+      /usr/bin/osascript -e "tell application \"$CHROME_APP\" to quit" >/dev/null 2>&1 &
+      for _ in $(seq 1 15); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null
+        for _ in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+      fi
+      if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null; sleep 2; fi
+    fi
+    launch "$@" || { echo "chrome-launch: open failed (no GUI login session?)" >&2; exit 1; }
+    for _ in $(seq 1 20); do sleep 1; [ -n "$(browser_pid)" ] && break; done
+    check; exit $? ;;
+  -h|--help) sed -n '2,52p' "$0"; exit 0 ;;
+  *)
+    launch "$@" || { echo "chrome-launch: open failed (no GUI login session?)" >&2; exit 1; }
+    exit 0 ;;
+esac

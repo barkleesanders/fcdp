@@ -31,8 +31,13 @@
 #   FCDP_BIN              fcdp CLI to probe with        (default: fcdp)
 #   FCDP_BRIDGE_LABEL     launchd label of the bridge   (default: com.barklee.fcdp-bridge)
 #   FCDP_WATCHDOG_STATE   state directory               (default: ~/.local/state/fcdp-watchdog)
-#   FCDP_PROFILES         comma-separated profiles for the reload rung
-#                         (default: "Profile 1")
+#   FCDP_PROFILES         comma-separated profiles for the reload rung and
+#                         the PREF-RESET detector (default: "Profile 1")
+#   FCDP_CHROME_LAUNCH    path to tools/chrome-launch/chrome-launch, used by
+#                         the KEYLESS-CHROME detector (default: beside this
+#                         script, then ../chrome-launch/, then PATH)
+#   FCDP_CHROME_USER_DATA Chrome user-data-dir for the PREF-RESET detector
+#                         (default: ~/Library/Application Support/Google/Chrome)
 #   FCDP_EXT_RELOAD_CMD   command run by rung 3 after opening each profile's
 #                         chrome://extensions page; receives the Chrome PID
 #                         as $1. Unset = rung 3 is skipped (the ladder moves
@@ -56,6 +61,98 @@ trap 'rmdir "$LOCKDIR" 2>/dev/null' EXIT
 now() { date +%s; }
 stamp() { date '+%F %T %Z'; }
 log() { echo "$(stamp) $*" >>"$LOG"; }
+
+# --- launch-integrity detectors (every tick, healthy or blind) --------------
+# A Chrome browser process started from an SSH/background session cannot read
+# the "Chrome Safe Storage" Keychain key; Chrome (through 158) then resets its
+# tracked preferences within seconds, wiping every extension registration and
+# developer mode (see tools/chrome-launch/chrome-launch for the mechanism).
+# Two detectors turn that from a mystery into a named, logged event. Both have
+# three outcomes — clean, finding, could-not-measure — and "could not measure"
+# is logged as such, never as clean.
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+CHROME_LAUNCH="${FCDP_CHROME_LAUNCH:-}"
+if [ -z "$CHROME_LAUNCH" ]; then
+  for CAND in "$SELF_DIR/chrome-launch" "$SELF_DIR/../chrome-launch/chrome-launch" "$(command -v chrome-launch 2>/dev/null)"; do
+    if [ -n "$CAND" ] && [ -x "$CAND" ]; then CHROME_LAUNCH="$CAND"; break; fi
+  done
+fi
+CHROME_UDD="${FCDP_CHROME_USER_DATA:-$HOME/Library/Application Support/Google/Chrome}"
+
+reset_stamp() {  # prints prefs.preference_reset_time (0 if never reset), or "x" if unreadable
+  /usr/bin/python3 - "$1" <<'PY' 2>/dev/null || echo x
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+    print((data.get("prefs") or {}).get("preference_reset_time") or 0)
+except Exception:
+    print("x")
+PY
+}
+
+browser_pid() {
+  # The real-profile browser process: no helper, no own user-data-dir, not
+  # headless. Identified by EXECUTABLE (ps comm), never by command text —
+  # `pgrep -f` also matches shells that merely mention the Chrome path, and
+  # auditing one of those is a false KEYLESS-CHROME alarm. Prefers the pid
+  # Chrome records in its own SingletonLock.
+  local P C A LOCK CANDS=""
+  for P in $(pgrep -f "Google Chrome.app/Contents/MacOS/Google Chrome"); do
+    C=$(ps -o comm= -p "$P" 2>/dev/null) || continue
+    case "$C" in */"Google Chrome.app/Contents/MacOS/Google Chrome") ;; *) continue ;; esac
+    A=$(ps -o args= -p "$P" 2>/dev/null) || continue
+    case "$A" in *--type=*|*--user-data-dir=*|*--headless*) continue ;; esac
+    CANDS="$CANDS $P"
+  done
+  [ -z "$CANDS" ] && return 0
+  LOCK=$(readlink "$CHROME_UDD/SingletonLock" 2>/dev/null | sed 's/.*-//')
+  for P in $CANDS; do [ "$P" = "$LOCK" ] && { echo "$P"; return 0; }; done
+  for P in $CANDS; do echo "$P"; return 0; done
+}
+
+# (a) PREF-RESET: a profile's reset stamp moved = Chrome wiped its tracked prefs.
+OLD_IFS="$IFS"; IFS=','
+for PROF in ${FCDP_PROFILES:-Profile 1}; do
+  KEY=$(printf '%s' "$PROF" | tr -c 'A-Za-z0-9' '_')
+  NEW=$(reset_stamp "$CHROME_UDD/$PROF/Secure Preferences")
+  SEEN="$STATE/reset-stamp-$KEY"
+  BLIND="$STATE/reset-unmeasured-$KEY"
+  if [ "$NEW" = "x" ]; then
+    # Unreadable (file missing, or macOS privacy protection denying this
+    # launchd job). Say so once per stretch; never count it as "no reset".
+    if [ ! -f "$BLIND" ]; then
+      touch "$BLIND"
+      log "PREF-RESET-CHECK unmeasured for $PROF: cannot read its Secure Preferences (see the README, 'Launch-integrity detectors')"
+    fi
+    continue
+  fi
+  rm -f "$BLIND"
+  if [ -f "$SEEN" ]; then
+    OLD=$(cat "$SEEN")
+    if [ "$NEW" != "$OLD" ] && [ "$NEW" != "0" ]; then
+      log "PREF-RESET $PROF: Chrome reset its tracked preferences (stamp $OLD -> $NEW). Extension registrations and developer mode in this profile were wiped. Usual cause: the browser was launched without Keychain access (binary exec from SSH/cron). Relaunch only through LaunchServices (chrome-launch / open -a), then re-load the extension."
+    fi
+  fi
+  echo "$NEW" >"$SEEN"
+done
+IFS="$OLD_IFS"
+
+# (b) KEYLESS-CHROME: audit each new browser pid once.
+BPID=$(browser_pid)
+if [ -n "$BPID" ] && [ "$BPID" != "$(cat "$STATE/audited-pid" 2>/dev/null)" ]; then
+  if [ -n "$CHROME_LAUNCH" ]; then
+    KL_OUT=$(timeout 15 "$CHROME_LAUNCH" --check 2>&1); KL_RC=$?
+    case "$KL_RC" in
+      0) : ;;
+      3) log "KEYLESS-CHROME $KL_OUT - this browser cannot read the Chrome Safe Storage key. A launch in this state after a GUI-session run wipes extension registrations, and no cookies are being saved. Do not exec the Chrome binary again: run 'chrome-launch --restart'." ;;
+      *) log "KEYLESS-CHECK unmeasured for chrome pid=$BPID (rc=$KL_RC): $KL_OUT" ;;
+    esac
+  else
+    log "KEYLESS-CHECK unmeasured for chrome pid=$BPID: chrome-launch not found (set FCDP_CHROME_LAUNCH)"
+  fi
+  echo "$BPID" >"$STATE/audited-pid"
+fi
 
 count_conns() {
   local out
@@ -166,6 +263,11 @@ if [ "$RESTART_DUE" = "1" ] && [ ! -f "$STATE/did-chrome" ]; then
     log "chrome-restart: still alive after TERM; SIGKILL"
     pkill -KILL -f "Google Chrome.app/Contents/MacOS/Google Chrome"; sleep 3
   fi
+  # Relaunch through LaunchServices ONLY. `open` starts Chrome inside the GUI
+  # login session whatever context this script runs in; exec'ing the Chrome
+  # binary here would start a keyless browser that resets its own tracked
+  # preferences and wipes every extension registration (see the detectors
+  # above). Never replace this with a direct binary exec.
   open -a "Google Chrome" >>"$LOG" 2>&1
   HEALED=0
   for i in $(seq 1 18); do

@@ -75,6 +75,10 @@ another extension, fcdp will refuse it — use a fresh tab.
 - `bridge.mjs` — Node daemon. WebSocket server (extension) + Unix socket `/tmp/fcdp.sock`
   (CLI), 4-byte-LE-length + JSON framing. Relays CLI ⇄ extension, fans events to subscribers.
 - `fcdp` — Python 3 CLI.
+- `tools/chrome-launch/chrome-launch` — macOS launcher and auditor: starts or restarts Chrome through
+  LaunchServices and tells you whether the running browser was launched in a way that will wipe its
+  extensions (see "Starting Chrome" below).
+- `tools/watchdog/` — external liveness watchdog for macOS, with launch-integrity detectors.
 
 ## Run
 ```bash
@@ -283,6 +287,55 @@ transports add handlers that an extension cannot enable on the Default profile.
 Direct and extension modes use different active-tab cache files, so switching
 transports cannot silently target an id from the other browser. An explicit
 `FCDP_TAB_CACHE` still overrides both for isolated jobs.
+
+## Starting Chrome: never exec the binary from SSH (macOS)
+
+If your unpacked extension keeps "disappearing" and Developer mode keeps turning itself off, the
+cause is very likely how Chrome gets launched, not the extension.
+
+**Mechanism.** Chrome keeps hashes of its protected ("tracked") preferences encrypted under the
+"Chrome Safe Storage" key in the login Keychain. A Chrome browser process started from an SSH
+session — `nohup ".../Contents/MacOS/Google Chrome" ... &`, `subprocess.Popen([CHROME, ...])`, a
+cron wrapper — cannot read that key (securityd answers `CSSMERR_CSP_NO_USER_INTERACTION`). Chrome
+then treats every protected preference as tampered and **resets it within about two seconds of
+launch**: `extensions.settings` (every extension registration in every profile that loads, not just
+fcdp) and `extensions.ui.developer_mode` are wiped, and the profile stamps
+`prefs.preference_reset_time`. A keyless Chrome also cannot save cookies, so site sign-ins die at
+the next restart. The wipe lands when a keyless run follows a normal GUI-session run.
+
+Measured on macOS with Chrome 158 (2026-11-30): reproduced 3 of 3 on a scratch profile; `open` from
+the same SSH session did **not** trigger it (LaunchServices starts Chrome inside the GUI login
+session); a GUI-session launch with `--use-mock-keychain` (wrong key) **did** — so the variable is
+Keychain-key availability, not SSH as such. Chromium changed this on main on 2026-11-20
+([d893ff2b42](https://github.com/chromium/chromium/commit/d893ff2b42b6c7ebd5df541546a4621eddeeb4eb),
+"Treat undecryptable encrypted hashes as missing"); builds that predate it reset instead.
+
+**The rule.** Start, restart, or poke your real Chrome only through LaunchServices:
+
+```bash
+tools/chrome-launch/chrome-launch --profile-directory="Profile 1"   # start, or hand args to the running instance
+tools/chrome-launch/chrome-launch --check      # 0 GUI session · 3 KEYLESS · 4 not running · 5 could not measure
+tools/chrome-launch/chrome-launch --restart    # quit + relaunch through LaunchServices, then --check
+open -a "Google Chrome"                         # the same safe path by hand
+```
+
+Never exec the Chrome binary for the real profile from SSH, cron, or any background session —
+whatever the reason ("I need the pid": read it with `pgrep` afterwards). A binary exec with its own
+`--user-data-dir` (scratch profile, headless render, a debug instance) does not touch the real
+profile and is outside the rule. Exit 5 from `--check` means *unmeasured*; never read it as a pass.
+
+**Recognising a wipe.** `prefs.preference_reset_time` in the profile's `Secure Preferences` has
+moved; wiped extensions leave husk entries in `extensions.settings` with no `location` key; and the
+unified log carries one line per keyless launch:
+
+```bash
+/usr/bin/log show --last 2h --predicate 'process == "Google Chrome" AND subsystem == "com.apple.securityd" AND category == "integrity" AND eventMessage CONTAINS "denying access"'
+```
+
+The watchdog logs both events for you (`PREF-RESET`, `KEYLESS-CHROME`) — see `tools/watchdog/README.md`.
+If `--check` reports KEYLESS: do not exec the binary again, run `chrome-launch --restart`, then
+re-do **Load unpacked** once. Expect one full sign-out on that restart; cookies persist afterwards.
+The fixture test for all of this is `tools/repro/launch-guard/run.sh`.
 
 ## Load caveat & integration
 `--load-extension` is silently ignored on Chrome 149 — load once via **Load unpacked**.

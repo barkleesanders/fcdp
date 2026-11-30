@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.3.1 — 2026-11-30
+
+Tooling and docs only — the extension itself is unchanged and stays at 0.3.0.
+
+Launch-guard release, from a root-caused recurring outage: the unpacked
+extension kept "disappearing" (and Developer mode kept switching off)
+because Chrome was being relaunched by exec'ing its binary from SSH. A
+browser process started that way cannot read the "Chrome Safe Storage"
+Keychain key (`CSSMERR_CSP_NO_USER_INTERACTION`), so Chrome (through 158)
+judges its tracked preferences tampered and resets them within seconds —
+wiping every extension registration in every loaded profile. The repair
+procedure was causing the next outage.
+
+- `tools/chrome-launch/chrome-launch` (new, macOS): starts or restarts the
+  real Chrome through LaunchServices only, and `--check` audits the running
+  browser — exit 0 GUI session, 3 KEYLESS (launched from SSH), 4 not
+  running, 5 could not measure.
+- Watchdog: two launch-integrity detectors that run on every tick, healthy
+  or blind — `PREF-RESET` (a profile's reset stamp moved) and
+  `KEYLESS-CHROME` (the running browser has no Keychain access, audited
+  once per pid). A detector that cannot measure logs `unmeasured`; it never
+  reports clean. New settings: `FCDP_CHROME_LAUNCH`, `FCDP_CHROME_USER_DATA`.
+- Watchdog: the Chrome-restart rung's `open -a` relaunch is now documented
+  in place as the only permitted relaunch path.
+- `tools/repro/launch-guard/run.sh` (new): fixture test that plants each
+  violation and checks the matching detector fires, and that compliant
+  input stays silent. Exit 0 pass, 1 fail, 77 partly unmeasured.
+- Docs: README section "Starting Chrome: never exec the binary from SSH"
+  (mechanism, evidence, the rule, how to recognise a wipe); INTEGRATE.md
+  note beside the Load-unpacked steps; watchdog README section.
+
 ## 0.3.0 — 2026-11-22
 
 Liveness release, from a real silent outage: Chrome's browser process
