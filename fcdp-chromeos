@@ -295,7 +295,7 @@ stop_runtime() {
 verify_runtime() {
   start_runtime >/dev/null
   local tab
-  tab="$(FCDP_CDP_URL="$ENDPOINT" "$ROOT/fcdp" tabs | awk '$2 == "about:blank" {print $1; exit}')"
+  tab="$(FCDP_CDP_URL="$ENDPOINT" "$ROOT/fcdp" tabs | awk '$3 == "about:blank" {print $2; exit}')"
   [[ -n "$tab" ]] || {
     printf 'ChromiumOS runtime exposed no about:blank page target\n' >&2
     return 2
