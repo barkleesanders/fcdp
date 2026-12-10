@@ -91,9 +91,11 @@ def page_target():
     if completed.returncode != 0:
         raise RuntimeError(f"fcdp tabs failed: {completed.stderr.strip()}")
     for line in completed.stdout.splitlines():
-        target_id = line.split("\t", 1)[0]
-        if len(target_id) >= 16 and all(character in "0123456789abcdefABCDEF" for character in target_id):
-            return target_id
+        # `fcdp tabs` prints profile \t tabId \t url \t title (profile is "-"
+        # outside bridge mode); the target id is not necessarily field 0.
+        for target_id in line.split("\t"):
+            if len(target_id) >= 16 and all(character in "0123456789abcdefABCDEF" for character in target_id):
+                return target_id
     raise RuntimeError("pipe bridge exposed no page target")
 
 
