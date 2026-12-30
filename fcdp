@@ -678,11 +678,30 @@ if(t&&t.toLowerCase().indexOf(q)>-1&&t.length<bestLen){best=cand[i];bestLen=t.le
 if(!el)return null;el.scrollIntoView({block:'center'});var r=el.getBoundingClientRect();
 return {x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),tag:el.tagName,text:(el.textContent||el.value||'').trim().slice(0,50)};})"""
 
-_FILL = r"""(function(sel,val){var el=document.querySelector(sel);if(!el)return {ok:false,err:'not found: '+sel};
-el.focus();var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
-var setter=Object.getOwnPropertyDescriptor(proto,'value').set;setter.call(el,val);
+# Fill one form field. mode 'css' finds `key` with querySelector; mode 'ref' finds the
+# element `fcdp snap` stamped with data-fcdp-ref=`key`. Both forms share this code so a
+# fix lands in both. The value setter MUST come from the element's own prototype: calling
+# HTMLInputElement's setter on a <select> throws "Illegal invocation", which used to
+# surface as a bare `null` with exit 0 and the selection untouched. A <select> only takes
+# a value one of its options carries, so a value no option has is a failure, not a
+# silent blank selection. Every failure returns {ok:false, err} (never throws), and no
+# path ever returns or quotes `val` -- the CLI must not echo filled values (passwords).
+_FILL = r"""(function(mode,key,val){try{
+var el=null,where=(mode==='ref'?'@'+key:key);
+if(mode==='ref'){el=document.querySelector('[data-fcdp-ref="'+key+'"]');
+if(!el)return {ok:false,err:'missing stamp for @'+key+' (page changed since snap? run fcdp snap again)'};}
+else{el=document.querySelector(key);if(!el)return {ok:false,err:'not found: '+key};}
+var tag=String(el.tagName||'').toUpperCase(),proto=null;
+if(tag==='SELECT'){var has=false;for(var i=0;i<el.options.length;i++){if(el.options[i].value===val){has=true;break;}}
+if(!has)return {ok:false,err:'no <option> with that value in '+where};proto=window.HTMLSelectElement.prototype;}
+else if(tag==='TEXTAREA'){proto=window.HTMLTextAreaElement.prototype;}
+else if(tag==='INPUT'){proto=window.HTMLInputElement.prototype;}
+else{return {ok:false,err:'not a fillable element: <'+tag.toLowerCase()+'> '+where};}
+el.focus();Object.getOwnPropertyDescriptor(proto,'value').set.call(el,val);
+if(tag==='SELECT'&&el.value!==val)return {ok:false,err:'selection did not change in '+where};
 el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
-return {ok:true,value:el.value};})"""
+return {ok:true,tag:tag.toLowerCase()};
+}catch(e){return {ok:false,err:'page error in '+where+': '+((e&&e.message)||String(e))};}})"""
 
 _READ = r"""(function(){var all=document.querySelectorAll('a,button,input,select,textarea,[role],summary,[onclick]');var out=[];
 for(var i=0;i<all.length&&out.length<80;i++){var el=all[i];var r=el.getBoundingClientRect();if(r.width===0||r.height===0)continue;
@@ -734,6 +753,37 @@ for(var i=0;i<all.length && items.length<maxN;i++){
 window.__fcdpSnap={at:Date.now(), url:location.href, items:items};
 return {title:document.title, url:location.href, count:items.length, items:items};
 })"""
+
+
+def _fill_fail(msg):
+    """Every fill failure: one line on stderr, exit 1, nothing on stdout. Scripts
+    chaining `fcdp fill` must be able to trust the exit status."""
+    die("fcdp fill: %s" % msg, 1)
+
+
+def _run_fill(conn, tid, mode, key, val):
+    """Run _FILL and return its result only when it is {ok:true}. A transport error,
+    an exception in page code (exceptionDetails), a non-object result (the old
+    `null`), or {ok:false} all exit 1. The messages never include `val`."""
+    expr = _FILL + "(%s,%s,%s)" % (json.dumps(mode), json.dumps(key), json.dumps(val))
+    r = conn.cmd(tid, "Runtime.evaluate",
+                 {"expression": expr, "returnByValue": True, "awaitPromise": True, "replMode": True})
+    conn.close()
+    if not isinstance(r, dict):
+        _fill_fail("no reply from the browser")
+    if r.get("error"):
+        _fill_fail("Runtime.evaluate failed: %s" % (r["error"].get("message") or r["error"]))
+    res = r.get("result") or {}
+    ed = res.get("exceptionDetails")
+    if ed:
+        desc = ((ed.get("exception") or {}).get("description") or ed.get("text") or "exception")
+        _fill_fail("page code threw: %s" % str(desc).splitlines()[0])
+    v = (res.get("result") or {}).get("value")
+    if not isinstance(v, dict):
+        _fill_fail("page returned no result object (got %s)" % type(v).__name__)
+    if v.get("ok") is not True:
+        _fill_fail(str(v.get("err") or "fill reported failure"))
+    return v
 
 
 def main():
@@ -1061,32 +1111,24 @@ return {ok:true,tag:el.tagName,href:el.href||null,name:(el.getAttribute('aria-la
         if len(rest) < 2:
             die('usage: fcdp fill [tab] <css|@N> "<value>"')
         sel = rest[0]; val = " ".join(rest[1:])
-        conn = Conn()
         mref = re.fullmatch(r"@(\d+)", sel)
         if mref:
             snap_path = "/tmp/fcdp-snap-%s.json" % tid
             try:
                 snap = json.load(open(snap_path))
             except Exception:
-                conn.close(); die("no snap for tab %s — run: fcdp snap %s" % (tid, tid))
+                _fill_fail("no snap for tab %s -- run: fcdp snap %s" % (tid, tid))
             ref = int(mref.group(1))
             it = next((x for x in snap.get("items") or [] if x.get("ref") == ref), None)
             if not it:
-                conn.close(); die("unknown ref @%d" % ref)
-            v = evalv(conn, tid, """(function(ref,val){var el=document.querySelector('[data-fcdp-ref="'+ref+'"]');
-if(!el) return {ok:false,err:'missing stamp'};
-el.focus(); var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
-var setter=Object.getOwnPropertyDescriptor(proto,'value'); if(setter&&setter.set){setter.set.call(el,val);} else {el.value=val;}
-el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true}));
-return {ok:true,tag:el.tagName,ref:Number(ref)};})(%s,%s)""" % (json.dumps(str(ref)), json.dumps(val)))
-            conn.close()
-            print(json.dumps({"ok": bool(isinstance(v, dict) and v.get("ok")), "ref": ref, "chars": len(val)})); return
-        v = evalv(conn, tid, _FILL + "(" + json.dumps(sel) + "," + json.dumps(val) + ")")
-        conn.close()
+                _fill_fail("unknown ref @%d (snap has %d)" % (ref, len(snap.get("items") or [])))
+            conn = Conn()
+            _run_fill(conn, tid, "ref", str(ref), val)
+            print(json.dumps({"ok": True, "ref": ref, "chars": len(val)})); return
+        conn = Conn()
+        _run_fill(conn, tid, "css", sel, val)
         # Never echo filled values (password-safe)
-        if isinstance(v, dict) and "value" in v:
-            v = {k: v[k] for k in v if k != "value"}; v["chars"] = len(val)
-        print(json.dumps(v)); return
+        print(json.dumps({"ok": True, "chars": len(val)})); return
 
     if c == "key":
         tid, rest = resolve_tid(a, 1)
