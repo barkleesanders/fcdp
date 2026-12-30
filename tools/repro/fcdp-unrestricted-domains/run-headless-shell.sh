@@ -50,7 +50,7 @@ fi
   about:blank >"$PROFILE_DIR/chrome.log" 2>&1 &
 SHELL_PID=$!
 
-for _ in {1..100}; do
+for _ in {1..600}; do
   [[ -s "$PROFILE_DIR/DevToolsActivePort" ]] && break
   kill -0 "$SHELL_PID" 2>/dev/null || break
   sleep 0.1
@@ -67,6 +67,11 @@ PORT="$(sed -n '1p' "$PROFILE_DIR/DevToolsActivePort")"
   exit 2
 }
 export FCDP_CDP_URL="http://127.0.0.1:$PORT"
+# The port file appears before the endpoint answers; wait for a real reply.
+for _ in {1..60}; do
+  curl -fsS --max-time 5 "$FCDP_CDP_URL/json/version" >/dev/null 2>&1 && break
+  sleep 0.5
+done
 export FCDP_TAB_CACHE="$PROFILE_DIR/fcdp-tab-cache"
 export FCDP_BIN="$ROOT/fcdp"
 python3 "$ROOT/tools/repro/fcdp-unrestricted-domains/probe.py" | tee "$RESULT"

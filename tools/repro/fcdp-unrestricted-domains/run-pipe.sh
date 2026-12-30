@@ -24,7 +24,7 @@ trap cleanup EXIT INT TERM
 node "$ROOT/fcdp-pipe.mjs" --socket "$SOCKET" --profile "$PROFILE_DIR/chrome" >"$LOG" 2>&1 &
 DAEMON_PID=$!
 
-for _ in {1..100}; do
+for _ in {1..900}; do
   [[ -S "$SOCKET" ]] && break
   kill -0 "$DAEMON_PID" 2>/dev/null || break
   sleep 0.1

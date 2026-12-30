@@ -26,6 +26,9 @@ const CHROME = flag(
 );
 const VERBOSE = process.argv.includes('--verbose');
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS = 20_000;
+// Chrome answers nothing until it has started: 3 to 21 s measured on a busy Mac.
+const STARTUP_TIMEOUT_MS = 80_000;
 const log = (...parts) => process.stderr.write(`[fcdp-pipe] ${parts.join(' ')}\n`);
 const vlog = (...parts) => VERBOSE && log(...parts);
 
@@ -118,7 +121,7 @@ class ChromePipe {
     }
   }
 
-  send(method, params = {}, sessionId) {
+  send(method, params = {}, sessionId, timeoutMs = REQUEST_TIMEOUT_MS) {
     const id = ++this.nextId;
     const message = { id, method, params };
     if (sessionId) message.sessionId = sessionId;
@@ -127,7 +130,7 @@ class ChromePipe {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`timeout waiting for ${method}`));
-      }, 20_000);
+      }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       this.input.write(`${JSON.stringify(message)}\0`);
     });
@@ -147,8 +150,8 @@ const targetSessions = new Map();
 const sessionTargets = new Map();
 const clients = new Set();
 
-async function pages() {
-  const { targetInfos = [] } = await pipe.send('Target.getTargets');
+async function pages(timeoutMs) {
+  const { targetInfos = [] } = await pipe.send('Target.getTargets', {}, undefined, timeoutMs);
   return targetInfos.filter((target) => target.type === 'page');
 }
 
@@ -287,7 +290,7 @@ chrome.on('exit', (code, signal) => {
 async function start() {
   // Full Chrome creates an initial page; chrome-headless-shell does not. Keep the
   // transport behavior identical by creating one only when the runtime has none.
-  if ((await pages()).length === 0) {
+  if ((await pages(STARTUP_TIMEOUT_MS)).length === 0) {
     await pipe.send('Target.createTarget', { url: 'about:blank' });
   }
   server.listen(SOCKET, () => {
