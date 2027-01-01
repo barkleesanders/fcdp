@@ -1,0 +1,5 @@
+{
+  "hard_limit_seconds": 60,
+  "test_command": "npm test",
+  "slow_threshold": 10
+}
